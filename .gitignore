@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+.vimeo_yt_token.json
+.vimeo_yt_playlist.json
+.vimeo_uploader_config.json
+cookies.txt
+client_secret.json
+*.egg-info/
+dist/
+build/
+.env
