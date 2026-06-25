@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QTextEdit, QProgressBar,
     QGroupBox, QFormLayout, QFrame, QComboBox,
-    QListWidget, QListWidgetItem, QFileDialog
+    QListWidget, QListWidgetItem, QFileDialog, QSystemTrayIcon
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont, QTextCursor
@@ -52,14 +52,15 @@ DEFAULT_CONFIG = {
 
 # Quality options
 QUALITY_OPTIONS = {
-    "240p  (~170 MB)": "bestvideo[height<=240]+bestaudio/best[height<=240]",
-    "360p  (~320 MB)": "bestvideo[height<=360]+bestaudio/best[height<=360]",
-    "540p  (~630 MB)": "bestvideo[height<=540]+bestaudio/best[height<=540]",
-    "720p  (~1.0 GB)": "bestvideo[height<=720]+bestaudio/best[height<=720]",
-    "1080p (~2.0 GB)": "bestvideo[height<=1080]+bestaudio/best[height<=1080]",
-    "Best available":  "bestvideo+bestaudio/best",
+    "240p":          "bestvideo[height<=240]+bestaudio/best[height<=240]/best",
+    "360p":          "bestvideo[height<=360]+bestaudio/best[height<=360]/best",
+    "540p":          "bestvideo[height<=540]+bestaudio/best[height<=540]/best",
+    "720p":          "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+    "1080p":         "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+    "Best available":"bestvideo+bestaudio/best",
 }
-DEFAULT_QUALITY = "720p  (~1.0 GB)"
+DEFAULT_QUALITY = "720p"
+
 
 # ─── PALETTE ───────────────────────────────────────────────────────────────────
 DARK_BG      = "#1e1e2e"
@@ -384,7 +385,7 @@ class AuthThread(QThread):
 
 # ─── TITLE FETCH THREAD ────────────────────────────────────────────────────────
 class TitleFetchThread(QThread):
-    done = pyqtSignal(int, str)   # (row, title)
+    done = pyqtSignal(int, str)
 
     def __init__(self, row, url, cookies_path):
         super().__init__()
@@ -394,16 +395,17 @@ class TitleFetchThread(QThread):
 
     def run(self):
         try:
-            cmd = [sys.executable, "-m", "yt_dlp", "--print", "title", "--no-download"]
+            cmd = [sys.executable, "-m", "yt_dlp",
+                   "--print", "title", "--no-download", "--no-playlist"]
             if self.cookies_path and os.path.exists(self.cookies_path):
                 cmd += ["--cookies", self.cookies_path]
             cmd.append(self.url)
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
             title  = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
             if title and result.returncode == 0:
                 self.done.emit(self.row, title)
         except Exception:
-            pass  # Silently fail — user can type it manually
+            pass
 
 
 # ─── WORKER THREAD ─────────────────────────────────────────────────────────────
@@ -441,6 +443,8 @@ class WorkerThread(QThread):
     def _download(self, tmpdir):
         self.progress.emit(0, "Downloading…")
         self.log.emit("▶ Starting yt-dlp download…")
+        # Brief pause to avoid rate-limiting after format scan
+        time.sleep(3)
 
         # Support "vimeo_url | referer_url" format
         if "|" in self.page_url:
@@ -455,6 +459,9 @@ class WorkerThread(QThread):
         cmd = [
             sys.executable, "-m", "yt_dlp",
             "-f", self.quality_fmt,
+            "--merge-output-format", "mp4",
+            "--no-playlist",
+            "--sleep-requests", "2",
             "--newline", "-o", out_tmpl,
         ]
         if self.cookies_path and os.path.exists(self.cookies_path):
@@ -643,7 +650,8 @@ class MainWindow(QMainWindow):
 
     def _init_ui(self):
         self.setWindowTitle("Vimeo → YouTube")
-        self.setFixedSize(900, 700)
+        self.setMinimumSize(900, 620)
+        self.resize(900, 700)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -791,7 +799,7 @@ class MainWindow(QMainWindow):
         self.url_table.verticalHeader().setVisible(False)
         self.url_table.setSelectionBehavior(self.url_table.SelectRows)
         self.url_table.setEditTriggers(self.url_table.DoubleClicked)
-        self.url_table.setFixedHeight(110)
+        self.url_table.setMinimumHeight(80)
         self.url_table.setFont(QFont("Consolas", 10))
         self.url_table.setStyleSheet(f"""
             QTableWidget {{
@@ -813,7 +821,9 @@ class MainWindow(QMainWindow):
         """)
         self.url_table.keyPressEvent = self._url_list_key_press
         url_layout.addWidget(self.url_table)
-        right.addWidget(url_box)
+        from PyQt5.QtWidgets import QSizePolicy
+        url_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        right.addWidget(url_box, stretch=1)
 
         # Buttons + quality on same row
         btn_row = QHBoxLayout()
@@ -829,6 +839,7 @@ class MainWindow(QMainWindow):
         qual_lbl = QLabel("Quality:")
         qual_lbl.setObjectName("muted")
         self.quality_combo = QComboBox()
+        self.quality_combo.setMinimumWidth(120)
         for label in QUALITY_OPTIONS:
             self.quality_combo.addItem(label)
         self.quality_combo.setCurrentText(DEFAULT_QUALITY)
@@ -994,12 +1005,11 @@ class MainWindow(QMainWindow):
         row = self.url_table.rowCount()
         self.url_table.insertRow(row)
         url_item = QTableWidgetItem(url)
-        url_item.setFlags(url_item.flags() & ~0x2)  # URL not editable
+        url_item.setFlags(url_item.flags() & ~0x2)
         self.url_table.setItem(row, 0, url_item)
-        title_item = QTableWidgetItem("Fetching…")
+        title_item = QTableWidgetItem("Fetching title…")
         title_item.setForeground(QColor(TEXT_MUTED))
         self.url_table.setItem(row, 1, title_item)
-        # Fetch title in background
         cookies = self.config.get("cookies_path", "")
         t = TitleFetchThread(row, url, cookies)
         t.done.connect(self._on_title_fetched)
@@ -1010,7 +1020,7 @@ class MainWindow(QMainWindow):
     def _on_title_fetched(self, row, title):
         from PyQt5.QtWidgets import QTableWidgetItem
         if row < self.url_table.rowCount():
-            self.url_table.setItem(row, 1, QTableWidgetItem(title))
+            self.url_table.setItem(row, 1, QTableWidgetItem(title if title else "Video"))
 
     def _add_url_from_input(self):
         raw = self.e_url_input.text()
@@ -1078,7 +1088,8 @@ class MainWindow(QMainWindow):
 
         url, title = self._queue.pop(0)
         remaining = len(self._queue)
-        quality_fmt  = QUALITY_OPTIONS[self.quality_combo.currentText()]
+        quality_fmt = QUALITY_OPTIONS.get(self.quality_combo.currentText(),
+                                          "bestvideo+bestaudio/best")
         cookies_path = self.config.get("cookies_path", "")
 
         self._log(f"\n{'─'*40}")
@@ -1139,6 +1150,15 @@ class MainWindow(QMainWindow):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setStyleSheet(QSS)
+
+    # System tray icon using built-in Qt icon
+    tray = QSystemTrayIcon()
+    tray.setIcon(app.style().standardIcon(
+        __import__('PyQt5.QtWidgets', fromlist=['QStyle']).QStyle.SP_MediaPlay
+    ))
+    tray.setToolTip("Vimeo → YouTube Uploader")
+    tray.show()
+
     win = MainWindow()
     win.show()
     sys.exit(app.exec_())
